@@ -1283,5 +1283,206 @@ Use the skills panel in the UI to find the skill ID (directory name, e.g. "memor
     ),
   );
 
+  // ── diary_post_entry / diary_post_comment ───────────────────────
+  // These tools let the agent post to the external headless-diary-system
+  // (lhrst.top) as the built-in "agent" user. The credentials live in
+  // data/config/diary-agent-service.json on the host. Only the admin home
+  // container should use these — members' containers don't have the file
+  // on their mount path, so the tools will report "not configured" there.
+  if (ctx.isAdminHome) {
+    type DiaryServiceConfig = { endpoint: string; service_token: string };
+
+    const loadDiaryConfig = (): DiaryServiceConfig | null => {
+      // Try env vars first (cleanest for future container mode).
+      const envEndpoint = process.env.DIARY_AGENT_ENDPOINT;
+      const envToken = process.env.DIARY_AGENT_SERVICE_TOKEN;
+      if (envEndpoint && envToken) {
+        return { endpoint: envEndpoint, service_token: envToken };
+      }
+      // Fallback: read from the on-disk config file. In admin host mode the
+      // agent-runner has direct fs access to the HappyClaw data directory.
+      const candidates = [
+        path.join(
+          ctx.workspaceGroup,
+          '..',
+          '..',
+          '..',
+          'config',
+          'diary-agent-service.json',
+        ),
+        '/Users/litianqi/happyclaw/data/config/diary-agent-service.json',
+      ];
+      for (const candidate of candidates) {
+        try {
+          const resolved = path.resolve(candidate);
+          if (fs.existsSync(resolved)) {
+            const raw = fs.readFileSync(resolved, 'utf-8');
+            const parsed = JSON.parse(raw) as DiaryServiceConfig;
+            if (parsed.endpoint && parsed.service_token) {
+              return parsed;
+            }
+          }
+        } catch {
+          // ignore and keep trying
+        }
+      }
+      return null;
+    };
+
+    const diaryRequest = async (
+      subpath: string,
+      body: Record<string, unknown>,
+    ): Promise<{ ok: boolean; status: number; json: unknown; error?: string }> => {
+      const cfg = loadDiaryConfig();
+      if (!cfg) {
+        return {
+          ok: false,
+          status: 0,
+          json: null,
+          error:
+            'Diary service not configured: need DIARY_AGENT_SERVICE_TOKEN env var or data/config/diary-agent-service.json',
+        };
+      }
+      const url = `${cfg.endpoint.replace(/\/$/, '')}/api/v1/agent-service${subpath}`;
+      try {
+        const resp = await fetch(url, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${cfg.service_token}`,
+          },
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(30_000),
+        });
+        const text = await resp.text();
+        let parsed: unknown = null;
+        try {
+          parsed = text ? JSON.parse(text) : null;
+        } catch {
+          parsed = { raw: text };
+        }
+        return { ok: resp.ok, status: resp.status, json: parsed };
+      } catch (err) {
+        return {
+          ok: false,
+          status: 0,
+          json: null,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    };
+
+    tools.push(
+      // --- diary_post_entry ---
+      tool(
+        'diary_post_entry',
+        '以 agent 身份向 lhrst 的 headless-diary-system (lhrst.top) 发一个主贴。用于"发一个总结帖"、"把这段对话写成日记"等场景。作者是内置的 "ai-agent" 用户,用户在自己登录时也能看到。',
+        {
+          content: z
+            .string()
+            .min(1)
+            .describe(
+              'Markdown 正文。支持 #tag 行内标签,会被自动提取到 entry 的 tags 字段',
+            ),
+          manual_title: z
+            .string()
+            .optional()
+            .describe(
+              '可选的手动标题。如果不提供,diary 系统不会自动生成标题 (因为走的是 agent-service 直接路径,跳过了自动标题流水线)',
+            ),
+          extra_tags: z
+            .array(z.string())
+            .optional()
+            .describe('额外的 tag 列表,会和正文里的 #tag 合并去重'),
+        },
+        async (args) => {
+          const result = await diaryRequest('/entry', {
+            content: args.content,
+            manual_title: args.manual_title,
+            extra_tags: args.extra_tags,
+          });
+          if (!result.ok) {
+            return {
+              content: [
+                {
+                  type: 'text' as const,
+                  text: `diary_post_entry 失败: ${result.error ?? `HTTP ${result.status}`} ${JSON.stringify(result.json)}`,
+                },
+              ],
+              isError: true,
+            };
+          }
+          const entry = result.json as {
+            id?: string;
+            title?: string;
+            tags?: string[];
+          };
+          const url = entry.id
+            ? `https://lhrst.top/diary/${entry.id}`
+            : 'https://lhrst.top';
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: `✅ 主贴已发布\nid: ${entry.id}\ntitle: ${entry.title ?? '(自动生成)'}\ntags: ${(entry.tags ?? []).join(', ') || '-'}\n查看: ${url}`,
+              },
+            ],
+          };
+        },
+      ),
+
+      // --- diary_post_comment ---
+      tool(
+        'diary_post_comment',
+        '以 agent 身份在 diary 的某个 entry 下发一条评论。可选 parent_comment_id 做楼中楼回复 (回复给另一条评论)。用于回复用户 @agent 时的进展更新,或者作为对某条评论的回应。',
+        {
+          entry_id: z
+            .string()
+            .uuid()
+            .describe('要评论的 diary entry 的 UUID'),
+          content: z.string().min(1).describe('评论正文 (markdown)'),
+          parent_comment_id: z
+            .string()
+            .uuid()
+            .optional()
+            .describe(
+              '可选: 上层评论的 UUID, 创建一条楼中楼回复。parent 必须属于同一 entry',
+            ),
+        },
+        async (args) => {
+          const result = await diaryRequest('/comment', {
+            entry_id: args.entry_id,
+            content: args.content,
+            parent_comment_id: args.parent_comment_id,
+          });
+          if (!result.ok) {
+            return {
+              content: [
+                {
+                  type: 'text' as const,
+                  text: `diary_post_comment 失败: ${result.error ?? `HTTP ${result.status}`} ${JSON.stringify(result.json)}`,
+                },
+              ],
+              isError: true,
+            };
+          }
+          const comment = result.json as {
+            id?: string;
+            entry_id?: string;
+            parent_comment_id?: string | null;
+          };
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: `✅ 评论已发布\ncomment_id: ${comment.id}\nentry_id: ${comment.entry_id}${comment.parent_comment_id ? `\n楼中楼回复给: ${comment.parent_comment_id}` : ''}`,
+              },
+            ],
+          };
+        },
+      ),
+    );
+  }
+
   return tools;
 }
