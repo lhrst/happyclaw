@@ -32,6 +32,10 @@ import type {
 export type { StreamEventType, StreamEvent } from './types.js';
 
 import { sanitizeFilename, generateFallbackName } from './utils.js';
+import {
+  extractSessionHistory as extractSessionHistoryImpl,
+  parseTranscript,
+} from './session-history.js';
 import { StreamEventProcessor } from './stream-processor.js';
 import { PREDEFINED_AGENTS } from './agent-definitions.js';
 import { createMcpTools } from './mcp-tools.js';
@@ -106,36 +110,114 @@ const SECURITY_RULES_PATH = path.join(
 );
 const SECURITY_RULES = fs.readFileSync(SECURITY_RULES_PATH, 'utf-8');
 
-/** 按渠道生成格式指南（仅 IM 渠道需要，Web 前端原生支持 Markdown + Mermaid） */
-function buildChannelGuidelines(channel: string): string {
-  switch (channel) {
-    case 'feishu':
-      return [
-        '## 飞书消息格式',
-        '',
-        '当前消息来自飞书。飞书卡片支持的 Markdown：**加粗**、_斜体_、`行内代码`、代码块、标题、列表、链接。',
-        '用户同时可以在 Web 端查看你的回复，Web 端支持完整 Markdown + Mermaid 图表渲染，因此**不要因为来源是飞书就限制输出格式**。',
-        '可使用 `send_image` 和 `send_file` 工具直接发送文件到飞书。',
-      ].join('\n');
-    case 'telegram':
-      return [
-        '## Telegram 消息格式',
-        '',
-        '当前消息来自 Telegram。Markdown 自动转换为 Telegram HTML，长消息自动分片（3800 字符）。',
-        '用户同时可以在 Web 端查看你的回复，Web 端支持完整 Markdown + Mermaid 图表渲染，因此**不要因为来源是 Telegram 就限制输出格式**。',
-        '可使用 `send_image` 和 `send_file` 工具直接发送文件到 Telegram。',
-      ].join('\n');
-    case 'qq':
-      return [
-        '## QQ 消息格式',
-        '',
-        '当前消息来自 QQ。Markdown 自动转换为纯文本，长消息自动分片（5000 字符）。',
-        '用户同时可以在 Web 端查看你的回复，Web 端支持完整 Markdown + Mermaid 图表渲染，因此**不要因为来源是 QQ 就限制输出格式**。',
-      ].join('\n');
-    default:
-      return '';
-  }
-}
+// HEARTBEAT.md 截断上限（仅作用于 fresh session 的近期工作提示）
+const HEARTBEAT_MAX_CHARS = 2048;
+
+const OUTPUT_GUIDELINES = [
+  '',
+  '## 输出格式',
+  '',
+  '### 图片引用',
+  '当你生成了图片文件并需要在回复中展示时，使用 Markdown 图片语法引用**相对路径**（相对于当前工作目录）：',
+  '`![描述](filename.png)`',
+  '',
+  '**禁止使用绝对路径**（如 `/workspace/group/filename.png`）。Web 界面会自动将相对路径解析为正确的文件下载地址。',
+  '',
+  '### 技术图表',
+  '需要输出技术图表（流程图、时序图、架构图、ER 图、类图、状态图、甘特图等）时，**使用 Mermaid 语法**，用 ```mermaid 代码块包裹。',
+  'Web 界面会自动将 Mermaid 代码渲染为可视化图表。',
+].join('\n');
+
+const INTERACTION_GUIDELINES = [
+  '',
+  '## 交互原则',
+  '',
+  '**始终专注于用户当前的实际消息。**',
+  '',
+  '- 你可能拥有多种 MCP 工具和 Skills，这些是你的辅助能力，**不是用户发送的内容**。',
+  '- **不要主动介绍、列举或描述你的可用工具**，除非用户明确询问「你能做什么」或「你有什么功能」。',
+  '- 当用户需要某个功能时，直接使用对应工具完成任务即可，无需事先解释工具的存在。',
+  '- 如果用户的消息很简短（如打招呼），简洁回应即可，不要用工具列表填充回复。',
+].join('\n');
+
+const SKILL_ROUTING_GUIDELINES = [
+  '',
+  '## 技能路由',
+  '',
+  '响应前检查 <system-reminder> 中列出的已安装 skills，将用户意图与 skill description 做匹配：',
+  '- 有明确匹配 → 使用 Skill 工具调用',
+  '- 不确定是否匹配 → 用 ToolSearch 搜索确认',
+  '- 无匹配 → 使用基础工具或直接回答',
+].join('\n');
+
+const WEB_FETCH_GUIDELINES = [
+  '',
+  '## 网页访问策略',
+  '',
+  '访问外部网页时优先使用 WebFetch（速度快）。',
+  '如果 WebFetch 失败（403、被拦截、内容为空或需要 JavaScript 渲染），',
+  '且 agent-browser 可用，立即改用 agent-browser 通过真实浏览器访问。不要反复重试 WebFetch。',
+].join('\n');
+
+const BACKGROUND_TASK_GUIDELINES = [
+  '',
+  '## 后台任务',
+  '',
+  '当用户要求执行耗时较长的批量任务（如批量文件处理、大规模数据操作等），',
+  '你应该使用 Task 工具并设置 `run_in_background: true`，让任务在后台运行。',
+  '这样用户无需等待，可以继续与你交流其他事项。',
+  '任务结束时你会自动收到通知，届时在对话中向用户汇报即可。',
+  '告知用户：「已为您在后台启动该任务，完成后我会第一时间反馈。现在有其他问题也可以随时问我。」',
+  '',
+  '### 任务通知处理（重要）',
+  '',
+  '当你收到多条后台任务的完成或失败通知时：',
+  '- **禁止逐条回复**。不要对每条通知都调用 `send_message`，这会导致 IM 群刷屏。',
+  '- **等待所有通知到齐后，汇总为一条消息回复用户**，例如：「N 个任务完成，M 个失败，失败原因：...」',
+  '- 对于已知的无害失败（如浏览器进程被回收、临时资源超时），**不需要通知用户**，静默忽略即可。',
+].join('\n');
+
+const GUIDELINES_BLOCK = `<guidelines>\n${OUTPUT_GUIDELINES}\n${WEB_FETCH_GUIDELINES}\n${BACKGROUND_TASK_GUIDELINES}\n</guidelines>`;
+
+const CONVERSATION_AGENT_GUIDELINES = [
+  '',
+  '## 子会话行为规则（最高优先级，覆盖其他冲突指令）',
+  '',
+  '你正在一个**子会话**中运行，不是主会话。以下规则覆盖全局记忆中的"响应行为准则"：',
+  '',
+  '1. **不要用 `send_message` 发送"收到"之类的确认消息** — 你的正常文本输出就是回复，不需要额外发消息',
+  '2. **每次回复只产生一条消息** — 把分析、结论、建议整合到一条回复中，不要拆成多条',
+  '3. **只在以下情况使用 `send_message`**：',
+  '   - 执行超过 2 分钟的长任务时，发送一次进度更新（不是确认收到）',
+  '   - 用户明确要求你"先回复一下"时',
+  '4. **你的正常文本输出会自动发送给用户**，不需要通过 `send_message` 转发',
+  '5. **回复语言使用简体中文**，除非用户用其他语言提问',
+].join('\n');
+
+const CONVERSATION_AGENT_BLOCK = `<agent-override>\n${CONVERSATION_AGENT_GUIDELINES}\n</agent-override>`;
+
+const CHANNEL_GUIDELINES: Record<string, string> = {
+  feishu: [
+    '## 飞书消息格式',
+    '',
+    '当前消息来自飞书。飞书卡片支持的 Markdown：**加粗**、_斜体_、`行内代码`、代码块、标题、列表、链接。',
+    '用户同时可以在 Web 端查看你的回复，Web 端支持完整 Markdown + Mermaid 图表渲染，因此**不要因为来源是飞书就限制输出格式**。',
+    '可使用 `send_image` 和 `send_file` 工具直接发送文件到飞书。',
+  ].join('\n'),
+  telegram: [
+    '## Telegram 消息格式',
+    '',
+    '当前消息来自 Telegram。Markdown 自动转换为 Telegram HTML，长消息自动分片（3800 字符）。',
+    '用户同时可以在 Web 端查看你的回复，Web 端支持完整 Markdown + Mermaid 图表渲染，因此**不要因为来源是 Telegram 就限制输出格式**。',
+    '可使用 `send_image` 和 `send_file` 工具直接发送文件到 Telegram。',
+  ].join('\n'),
+  qq: [
+    '## QQ 消息格式',
+    '',
+    '当前消息来自 QQ。Markdown 自动转换为纯文本，长消息自动分片（5000 字符）。',
+    '用户同时可以在 Web 端查看你的回复，Web 端支持完整 Markdown + Mermaid 图表渲染，因此**不要因为来源是 QQ 就限制输出格式**。',
+  ].join('\n'),
+};
 
 /**
  * 规范化图片 MIME：
@@ -242,10 +324,7 @@ class MessageStream {
   private done = false;
 
   push(text: string, images?: Array<{ data: string; mimeType?: string }>): string[] {
-    // 预防性 invariant：stream.done=true 后不应再有 caller 调用 push（pollIpcDuringQuery
-    // 已通过 stream.ended 守护拦住主路径）。此守护防止上游重构（例如 SDK write-pump 在
-    // transport.close() 后仍 drain 残留消息）或未来新增的 push 调用点引入崩溃，避免
-    // 写入已关闭的 SDK transport 触发 "ProcessTransport is not ready for writing"。
+    // stream.done=true 后禁止写入已关闭的 SDK transport，否则触发 "ProcessTransport is not ready for writing"
     if (this.done) {
       return ['Stream already ended, message will be processed in the next query'];
     }
@@ -253,7 +332,6 @@ class MessageStream {
     const rejectedReasons: string[] = [];
     let filteredImages = images;
 
-    // 过滤超限图片，在发送给 SDK 之前拦截
     if (filteredImages && filteredImages.length > 0) {
       const { valid, rejected } = filterOversizedImages(filteredImages);
       rejectedReasons.push(...rejected);
@@ -565,75 +643,23 @@ function createPreCompactHook(
 }
 
 /**
- * Extract recent conversation history from a session's JSONL transcript.
- * Used when session resume fails to inject context into the fresh session's prompt.
+ * Wrapper around the pure extractSessionHistory implementation in
+ * session-history.ts. Resolves the SDK transcript directory using the
+ * runtime CLAUDE_CONFIG_DIR + WORKSPACE_GROUP layout, then delegates.
  */
 function extractSessionHistory(oldSessionId: string): string | null {
-  try {
-    const configDir = process.env.CLAUDE_CONFIG_DIR
-      || path.join(process.env.HOME || '/home/node', '.claude');
-    // SDK stores transcripts at: <configDir>/projects/<encoded-cwd>/<sessionId>.jsonl
-    // where encoded-cwd replaces '/' with '-'
-    const encodedCwd = WORKSPACE_GROUP.replace(/\//g, '-');
-    const transcriptPath = path.join(configDir, 'projects', encodedCwd, `${oldSessionId}.jsonl`);
-
-    if (!fs.existsSync(transcriptPath)) {
-      log(`Session transcript not found at ${transcriptPath}`);
-      return null;
-    }
-
-    const content = fs.readFileSync(transcriptPath, 'utf-8');
-    const messages = parseTranscript(content);
-    if (messages.length === 0) return null;
-
-    // Take the last N messages for context (aligned with RECOVERY_HISTORY_LIMIT in src/index.ts)
-    const RECOVERY_HISTORY_LIMIT = 20;
-    const recentMessages = messages.slice(-RECOVERY_HISTORY_LIMIT);
-
-    const historyLines = recentMessages.map((m) => {
-      const role = m.role === 'user' ? 'User' : 'HappyClaw';
-      const truncated = m.content.length > 500 ? m.content.slice(0, 500) + '…' : m.content;
-      // Strip lone surrogates (unpaired) to avoid API JSON errors, preserving valid surrogate pairs (emoji etc.)
-      const cleaned = truncated.replace(/(?:[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF])/g, '');
-      return `[${role}] ${cleaned}`;
-    });
-
-    log(`Extracted ${recentMessages.length} messages from old session ${oldSessionId} for context injection`);
-
-    return '<system_context>\n' +
-      '会话恢复失败，当前为新会话。以下是之前的对话记录，供你了解上下文（请基于这些上下文继续对话）：\n\n' +
-      historyLines.join('\n') +
-      '\n</system_context>\n\n';
-  } catch (err) {
-    log(`Failed to extract session history: ${err instanceof Error ? err.message : String(err)}`);
-    return null;
-  }
-}
-
-function parseTranscript(content: string): ParsedMessage[] {
-  const messages: ParsedMessage[] = [];
-
-  for (const line of content.split('\n')) {
-    if (!line.trim()) continue;
-    try {
-      const entry = JSON.parse(line);
-      if (entry.type === 'user' && entry.message?.content) {
-        const text = typeof entry.message.content === 'string'
-          ? entry.message.content
-          : entry.message.content.map((c: { text?: string }) => c.text || '').join('');
-        if (text) messages.push({ role: 'user', content: text });
-      } else if (entry.type === 'assistant' && entry.message?.content) {
-        const textParts = entry.message.content
-          .filter((c: { type: string }) => c.type === 'text')
-          .map((c: { text: string }) => c.text);
-        const text = textParts.join('');
-        if (text) messages.push({ role: 'assistant', content: text });
-      }
-    } catch {
-    }
-  }
-
-  return messages;
+  const configDir =
+    process.env.CLAUDE_CONFIG_DIR ||
+    path.join(process.env.HOME || '/home/node', '.claude');
+  // SDK stores transcripts at: <configDir>/projects/<encoded-cwd>/<sessionId>.jsonl
+  // where encoded-cwd replaces '/' with '-'
+  const encodedCwd = WORKSPACE_GROUP.replace(/\//g, '-');
+  const transcriptDir = path.join(configDir, 'projects', encodedCwd);
+  return extractSessionHistoryImpl({
+    transcriptDir,
+    sessionId: oldSessionId,
+    log,
+  });
 }
 
 function formatTranscriptMarkdown(messages: ParsedMessage[], title?: string | null): string {
@@ -1118,38 +1144,18 @@ async function runQuery(
 
   const processor = new StreamEventProcessor(emit, log);
 
-  // Build system prompt: memory recall guidance.
-  // 注：用户级 CLAUDE.md（WORKSPACE_GLOBAL/CLAUDE.md）由 SDK 通过
-  // additionalDirectories + settingSources:['project','user'] 自动发现加载，
-  // 不再手动读取和注入，避免同一份内容被 cache 两次（#377）。
   const { isHome, isAdminHome } = normalizeHomeFlags(containerInput);
 
-  const outputGuidelines = [
-    '',
-    '## 输出格式',
-    '',
-    '### 图片引用',
-    '当你生成了图片文件并需要在回复中展示时，使用 Markdown 图片语法引用**相对路径**（相对于当前工作目录）：',
-    '`![描述](filename.png)`',
-    '',
-    '**禁止使用绝对路径**（如 `/workspace/group/filename.png`）。Web 界面会自动将相对路径解析为正确的文件下载地址。',
-    '',
-    '### 技术图表',
-    '需要输出技术图表（流程图、时序图、架构图、ER 图、类图、状态图、甘特图等）时，**使用 Mermaid 语法**，用 ```mermaid 代码块包裹。',
-    'Web 界面会自动将 Mermaid 代码渲染为可视化图表。',
-  ].join('\n');
-
-  // Read HEARTBEAT.md (recent work summary) — only for home containers.
-  // Non-home containers are task-isolated and should not see unrelated work history,
-  // which can mislead the agent into "continuing" previous tasks instead of
-  // focusing on the user's current message.
+  // Resumed sessions carry prior history — skip re-injecting HEARTBEAT.md to save cache tokens.
   let heartbeatContent = '';
-  if (isHome) {
+  if (isHome && !sessionId) {
     const heartbeatPath = path.join(WORKSPACE_GLOBAL, 'HEARTBEAT.md');
     if (fs.existsSync(heartbeatPath)) {
       try {
         const raw = fs.readFileSync(heartbeatPath, 'utf-8');
-        const truncated = raw.length > 2048 ? raw.slice(0, 2048) + '\n\n[...截断]' : raw;
+        const truncated = raw.length > HEARTBEAT_MAX_CHARS
+          ? raw.slice(0, HEARTBEAT_MAX_CHARS) + '\n\n[...截断]'
+          : raw;
         heartbeatContent = [
           '',
           '## 近期工作参考（仅供背景了解）',
@@ -1164,105 +1170,20 @@ async function runQuery(
     }
   }
 
-  // Interaction guidelines to prevent the agent from confusing MCP tool
-  // descriptions with user input, or proactively describing available tools.
-  const interactionGuidelines = [
-    '',
-    '## 交互原则',
-    '',
-    '**始终专注于用户当前的实际消息。**',
-    '',
-    '- 你可能拥有多种 MCP 工具和 Skills，这些是你的辅助能力，**不是用户发送的内容**。',
-    '- **不要主动介绍、列举或描述你的可用工具**，除非用户明确询问「你能做什么」或「你有什么功能」。',
-    '- 当用户需要某个功能时，直接使用对应工具完成任务即可，无需事先解释工具的存在。',
-    '- 如果用户的消息很简短（如打招呼），简洁回应即可，不要用工具列表填充回复。',
-  ].join('\n');
-
-  // Skill routing directive: remind the model to consult the skills listing
-  // that the harness injects via <system-reminder> before falling back to
-  // basic tools.
-  const skillRoutingGuidelines = [
-    '',
-    '## 技能路由',
-    '',
-    '响应前检查 <system-reminder> 中列出的已安装 skills，将用户意图与 skill description 做匹配：',
-    '- 有明确匹配 → 使用 Skill 工具调用',
-    '- 不确定是否匹配 → 用 ToolSearch 搜索确认',
-    '- 无匹配 → 使用基础工具或直接回答',
-  ].join('\n');
-
-  const webFetchGuidelines = [
-    '',
-    '## 网页访问策略',
-    '',
-    '访问外部网页时优先使用 WebFetch（速度快）。',
-    '如果 WebFetch 失败（403、被拦截、内容为空或需要 JavaScript 渲染），',
-    '且 agent-browser 可用，立即改用 agent-browser 通过真实浏览器访问。不要反复重试 WebFetch。',
-  ].join('\n');
-
-  const backgroundTaskGuidelines = [
-    '',
-    '## 后台任务',
-    '',
-    '当用户要求执行耗时较长的批量任务（如批量文件处理、大规模数据操作等），',
-    '你应该使用 Task 工具并设置 `run_in_background: true`，让任务在后台运行。',
-    '这样用户无需等待，可以继续与你交流其他事项。',
-    '任务结束时你会自动收到通知，届时在对话中向用户汇报即可。',
-    '告知用户：「已为您在后台启动该任务，完成后我会第一时间反馈。现在有其他问题也可以随时问我。」',
-    '',
-    '### 任务通知处理（重要）',
-    '',
-    '当你收到多条后台任务的完成或失败通知时：',
-    '- **禁止逐条回复**。不要对每条通知都调用 `send_message`，这会导致 IM 群刷屏。',
-    '- **等待所有通知到齐后，汇总为一条消息回复用户**，例如：「N 个任务完成，M 个失败，失败原因：...」',
-    '- 对于已知的无害失败（如浏览器进程被回收、临时资源超时），**不需要通知用户**，静默忽略即可。',
-  ].join('\n');
-
-  // Conversation agents (sub-conversations with agentId) get special behavioral guidelines
-  // to prevent excessive send_message usage and duplicate responses.
-  const conversationAgentGuidelines = containerInput.agentId ? [
-    '',
-    '## 子会话行为规则（最高优先级，覆盖其他冲突指令）',
-    '',
-    '你正在一个**子会话**中运行，不是主会话。以下规则覆盖全局记忆中的"响应行为准则"：',
-    '',
-    '1. **不要用 `send_message` 发送"收到"之类的确认消息** — 你的正常文本输出就是回复，不需要额外发消息',
-    '2. **每次回复只产生一条消息** — 把分析、结论、建议整合到一条回复中，不要拆成多条',
-    '3. **只在以下情况使用 `send_message`**：',
-    '   - 执行超过 2 分钟的长任务时，发送一次进度更新（不是确认收到）',
-    '   - 用户明确要求你"先回复一下"时',
-    '4. **你的正常文本输出会自动发送给用户**，不需要通过 `send_message` 转发',
-    '5. **回复语言使用简体中文**，除非用户用其他语言提问',
-  ].join('\n') : '';
-
   const channel = getChannelFromJid(containerInput.chatJid);
-  const channelGuidelines = buildChannelGuidelines(channel);
+  const channelGuidelines = CHANNEL_GUIDELINES[channel] ?? '';
 
+  // SDK settingSources 只加载 ~/.claude/CLAUDE.md 本体，不递归加载 rules/；
+  // 容器模式下 $HOME 指向会话目录，宿主机 CLAUDE.md 也读不到。因此 guidelines 必须 inline 注入。
   const systemPromptAppend = [
-    // L1: Identity — 用户级 CLAUDE.md 由 SDK 通过 additionalDirectories +
-    // settingSources:['project','user'] 自动发现加载，不再手动注入 <user-profile>，
-    // 避免同一份 globalClaudeMd 被 cache 两次（详见 #377）
-
-    // L2: Behavior — 核心行为约束（始终注入所有容器）
-    `<behavior>\n${interactionGuidelines}\n</behavior>`,
-    `<skill-routing>\n${skillRoutingGuidelines}\n</skill-routing>`,
+    `<behavior>\n${INTERACTION_GUIDELINES}\n</behavior>`,
+    `<skill-routing>\n${SKILL_ROUTING_GUIDELINES}\n</skill-routing>`,
     `<security>\n${SECURITY_RULES}\n</security>`,
-
-    // L3: Context — 记忆系统与工作背景
     `<memory-system>\n${memoryRecall}\n</memory-system>`,
     heartbeatContent && `<recent-work>\n${heartbeatContent}\n</recent-work>`,
-
-    // L4: Reference — 输出格式、网页访问、后台任务、渠道指南
-    // 这些规范必须 inline 注入：SDK settingSources 仅加载 ~/.claude/CLAUDE.md 本体，
-    // 不会递归加载 ~/.claude/rules/ 下的独立文件；且 container 模式下容器内 $HOME
-    // 指向会话目录，连宿主机 CLAUDE.md 都读不到。
-    `<output-format>\n${outputGuidelines}\n</output-format>`,
-    `<web-access>\n${webFetchGuidelines}\n</web-access>`,
-    `<background-tasks>\n${backgroundTaskGuidelines}\n</background-tasks>`,
+    GUIDELINES_BLOCK,
     channelGuidelines && `<channel-format>\n${channelGuidelines}\n</channel-format>`,
-
-    // Override: Sub-Agent 行为覆盖
-    conversationAgentGuidelines && `<agent-override>\n${conversationAgentGuidelines}\n</agent-override>`,
+    containerInput.agentId && CONVERSATION_AGENT_BLOCK,
   ].filter(Boolean).join('\n');
 
   // Home containers (admin & member) can access global and memory directories.
@@ -1279,6 +1200,14 @@ async function runQuery(
     ipcPolling = false;
     stream.end();
     return { newSessionId, lastAssistantUuid, closedDuringQuery, interruptedDuringQuery };
+  }
+
+  // SystemSettings.autoCompactWindow（通过 AUTO_COMPACT_WINDOW 环境变量注入）
+  // 0 = SDK 默认（约 1M）；>0 = 通过 settings flag-layer 提前触发对话压缩
+  const autoCompactWindow = parseInt(process.env.AUTO_COMPACT_WINDOW ?? '0', 10);
+  const flagSettings: Record<string, unknown> = {};
+  if (Number.isFinite(autoCompactWindow) && autoCompactWindow > 0) {
+    flagSettings.autoCompactWindow = autoCompactWindow;
   }
 
   try {
@@ -1299,6 +1228,7 @@ async function runQuery(
       agentProgressSummaries: true,
       settingSources: ['project', 'user'],
       includePartialMessages: true,
+      ...(Object.keys(flagSettings).length > 0 ? { settings: flagSettings as any } : {}),
       mcpServers: {
         ...loadUserMcpServers(),     // 用户配置的 MCP（stdio/http/sse），SDK 原生支持
         happyclaw: mcpServerConfig,  // 内置 SDK MCP 放最后，确保不被同名覆盖
@@ -1978,15 +1908,8 @@ async function main(): Promise<void> {
             writeOutput({ status: 'closed', result: null });
             break;
           }
-          // Handle abnormal states from auto-continue runQuery (these were
-          // previously handled by the main loop's `continue` re-entry; now that
-          // auto-continue is a standalone call we must check them explicitly).
           if (autoContResult.sessionResumeFailed) {
             log('WARN: Session resume failed during auto-continue, clearing session');
-            // 镜像主循环 sessionResumeFailed 的 history 注入逻辑：
-            // 在清空 sessionId 之前从旧 JSONL 转录中提取最近对话历史，
-            // 暂存到 pendingHistoryContext，下一轮主循环 query 会在用户消息前消费它。
-            // 与主循环不同，此处无法直接拼到 prompt（auto-continue 已结束，需等待下一条 IPC 消息）。
             if (sessionId) {
               const historyContext = extractSessionHistory(sessionId);
               if (historyContext) {
@@ -1998,7 +1921,6 @@ async function main(): Promise<void> {
             latestSessionId = undefined;
             resumeAt = undefined;
             mcpServerConfig = buildMcpServerConfig();
-            // Fall through to wait for next IPC message with a fresh session.
           }
           if (autoContResult.unrecoverableTranscriptError) {
             log('WARN: Unrecoverable transcript error during auto-continue, signaling reset');

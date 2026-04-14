@@ -18,6 +18,7 @@ import {
   isDockerAvailable,
   updateWeChatNoProxy,
 } from './config.js';
+import { detectImageMimeType } from './image-detector.js';
 import { interruptibleSleep } from './message-notifier.js';
 import {
   AvailableGroup,
@@ -2317,8 +2318,14 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
         const role = m.is_from_me ? 'assistant' : m.sender_name;
         const truncated =
           m.content.length > 500 ? m.content.slice(0, 500) + '…' : m.content;
-        // Strip lone surrogates to avoid API JSON errors
-        const cleaned = truncated.replace(/[\uD800-\uDFFF]/g, '');
+        // Strip lone (unpaired) surrogates while preserving valid surrogate pairs
+        // such as emoji. Must stay byte-for-byte aligned with the matching regex
+        // in container/agent-runner/src/index.ts:extractSessionHistory — both
+        // sides feed the same Anthropic API and must produce identical strings.
+        const cleaned = truncated.replace(
+          /(?:[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF])/g,
+          '',
+        );
         return `[${role}] ${cleaned}`;
       });
       prompt =
@@ -2926,11 +2933,8 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
                 if (localImagePaths.length > 0 && replySourceImJid) {
                   for (const imgPath of localImagePaths) {
                     try {
-                      const imgBuf = fs.readFileSync(imgPath);
-                      const mimeType =
-                        path.extname(imgPath).toLowerCase() === '.png'
-                          ? 'image/png'
-                          : 'image/jpeg';
+                      const imgBuf = await fs.promises.readFile(imgPath);
+                      const mimeType = detectImageMimeType(imgBuf);
                       await imManager.sendImage(
                         replySourceImJid,
                         imgBuf,
@@ -4203,15 +4207,26 @@ function startIpcWatcher(): void {
 
                   // For conversation agents, use activeImReplyRoutes (the IM
                   // channel this conversation agent is bound to — e.g. DingTalk JID).
+                  // For home containers, always prefer activeImReplyRoutes because
+                  // the agent's ctx.chatJid is frozen to whichever IM channel
+                  // started the session, while home containers serve messages
+                  // from multiple IM channels concurrently — the route map is
+                  // the source of truth, updated via activeRouteUpdaters on each
+                  // IPC injection.
                   const imgImRoute = ipcAgentId
                     ? (activeImReplyRoutes.get(
                         `${data.chatJid}#agent:${ipcAgentId}`,
                       ) ??
                       activeImReplyRoutes.get(sourceGroup) ??
                       null)
-                    : getChannelType(data.chatJid) !== null
-                      ? data.chatJid
-                      : (activeImReplyRoutes.get(sourceGroup) ?? null);
+                    : isHome
+                      ? (activeImReplyRoutes.get(sourceGroup) ??
+                        (getChannelType(data.chatJid) !== null
+                          ? data.chatJid
+                          : null))
+                      : getChannelType(data.chatJid) !== null
+                        ? data.chatJid
+                        : (activeImReplyRoutes.get(sourceGroup) ?? null);
                   if (imgImRoute) {
                     const sent = await retryImOperation(
                       'send_image',
@@ -5058,13 +5073,20 @@ async function processTaskIpc(
 
           // Route to IM: for conversation agents, use activeImReplyRoutes (the IM
           // channel this conversation agent is bound to — e.g. DingTalk group JID).
+          // Home containers also prefer the route map because their ctx.chatJid
+          // is frozen to the session's first IM source, see send_image above.
           const fileImRoute = ipcAgentId
             ? (activeImReplyRoutes.get(`${data.chatJid}#agent:${ipcAgentId}`) ??
               activeImReplyRoutes.get(sourceGroup) ??
               null)
-            : getChannelType(data.chatJid) !== null
-              ? data.chatJid
-              : (activeImReplyRoutes.get(sourceGroup) ?? null);
+            : isHome
+              ? (activeImReplyRoutes.get(sourceGroup) ??
+                (getChannelType(data.chatJid) !== null
+                  ? data.chatJid
+                  : null))
+              : getChannelType(data.chatJid) !== null
+                ? data.chatJid
+                : (activeImReplyRoutes.get(sourceGroup) ?? null);
           if (fileImRoute) {
             const imFileName = data.fileName || path.basename(resolvedPath);
             const sent = await retryImOperation('send_file', fileImRoute, () =>
@@ -6106,7 +6128,7 @@ async function startMessageLoop(): Promise<void> {
     stuckRunnerCheckCounter++;
     if (stuckRunnerCheckCounter >= STUCK_RUNNER_CHECK_INTERVAL_POLLS) {
       stuckRunnerCheckCounter = 0;
-      recoverStuckPendingGroups();
+      await recoverStuckPendingGroups();
     }
 
     await interruptibleSleep(POLL_INTERVAL);
@@ -6118,25 +6140,24 @@ async function startMessageLoop(): Promise<void> {
  * Returns true if any descendant is consuming CPU (> 0.5%), indicating
  * real work (training, processing) rather than a network-blocked hang.
  */
-function hasActiveCpuDescendants(pid: number): boolean {
+async function hasActiveCpuDescendants(pid: number): Promise<boolean> {
+  const execFileAsync = promisify(execFile);
   try {
-    const { execSync } = require('child_process');
-    // Get all descendant PIDs recursively using pgrep
-    const pids = execSync(`pgrep -P ${pid}`, {
+    // Get direct child PIDs using pgrep
+    const { stdout: pgrepOut } = await execFileAsync('pgrep', ['-P', String(pid)], {
       timeout: 3000,
-      encoding: 'utf8',
-    }).trim();
+    });
+    const pids = pgrepOut.trim();
     if (!pids) return false;
 
     // Check CPU usage of all child PIDs
     const pidList = pids.split('\n').join(',');
-    const psOutput = execSync(`ps -p ${pidList} -o pid=,pcpu=`, {
+    const { stdout: psOut } = await execFileAsync('ps', ['-p', pidList, '-o', 'pid=,pcpu='], {
       timeout: 3000,
-      encoding: 'utf8',
-    }).trim();
-    if (!psOutput) return false;
+    });
+    if (!psOut.trim()) return false;
 
-    for (const line of psOutput.split('\n')) {
+    for (const line of psOut.trim().split('\n')) {
       const cpu = parseFloat(line.trim().split(/\s+/)[1] || '0');
       if (cpu > 0.5) return true;
     }
@@ -6146,14 +6167,14 @@ function hasActiveCpuDescendants(pid: number): boolean {
   }
 }
 
-function recoverStuckPendingGroups(): void {
+async function recoverStuckPendingGroups(): Promise<void> {
   const stuckGroups = queue.getStuckPendingGroups(STUCK_RUNNER_IDLE_MS);
   for (const { jid, idleMs } of stuckGroups) {
     // Before restarting, check if the runner process has active child processes.
     // If children exist, the agent is likely executing a long-running command
     // (e.g. training, downloading datasets) — skip restart to avoid killing it.
     const pid = queue.getRunnerPid(jid);
-    if (pid && hasActiveCpuDescendants(pid)) {
+    if (pid && (await hasActiveCpuDescendants(pid))) {
       logger.info(
         { chatJid: jid, idleMs, pid },
         'Runner idle but has CPU-active child processes; skipping restart',
@@ -6959,148 +6980,125 @@ async function connectUserIMChannels(
   const onBotAddedToGroup = buildOnNewChat(userId, homeFolder); // reuse same logic: auto-register
   const onBotRemovedFromGroup = buildOnBotRemovedFromGroup();
 
-  let feishu = false;
-  let telegram = false;
-  let qq = false;
-  let wechat = false;
-  let dingtalk = false;
-  let discord = false;
-
-  if (
+  // 各渠道互相独立，并发连接避免启动时延 N×M 累加
+  const feishuTask =
     feishuConfig &&
     feishuConfig.enabled !== false &&
     feishuConfig.appId &&
     feishuConfig.appSecret
-  ) {
-    feishu = await imManager.connectUserFeishu(
-      userId,
-      feishuConfig,
-      onNewChat,
-      {
-        ignoreMessagesBefore,
-        onCommand: handleCommand,
-        resolveGroupFolder,
-        resolveEffectiveChatJid,
-        onAgentMessage,
-        onBotAddedToGroup,
-        onBotRemovedFromGroup,
-        shouldProcessGroupMessage,
-        isGroupOwnerMessage,
-        onCardInterrupt: handleCardInterrupt,
-      },
-    );
-  }
+      ? imManager.connectUserFeishu(userId, feishuConfig, onNewChat, {
+          ignoreMessagesBefore,
+          onCommand: handleCommand,
+          resolveGroupFolder,
+          resolveEffectiveChatJid,
+          onAgentMessage,
+          onBotAddedToGroup,
+          onBotRemovedFromGroup,
+          shouldProcessGroupMessage,
+          isGroupOwnerMessage,
+          onCardInterrupt: handleCardInterrupt,
+        })
+      : Promise.resolve(false);
 
-  if (
+  const telegramTask =
     telegramConfig &&
     telegramConfig.enabled !== false &&
     telegramConfig.botToken
-  ) {
-    telegram = await imManager.connectUserTelegram(
-      userId,
-      telegramConfig,
-      onNewChat,
-      buildIsChatAuthorized(userId),
-      buildOnPairAttempt(userId),
-      {
-        onCommand: handleCommand,
-        ignoreMessagesBefore,
-        resolveGroupFolder,
-        resolveEffectiveChatJid,
-        onAgentMessage,
-        onBotAddedToGroup: buildTelegramBotAddedHandler(userId, homeFolder),
-        onBotRemovedFromGroup,
-      },
-    );
-  }
+      ? imManager.connectUserTelegram(
+          userId,
+          telegramConfig,
+          onNewChat,
+          buildIsChatAuthorized(userId),
+          buildOnPairAttempt(userId),
+          {
+            onCommand: handleCommand,
+            ignoreMessagesBefore,
+            resolveGroupFolder,
+            resolveEffectiveChatJid,
+            onAgentMessage,
+            onBotAddedToGroup: buildTelegramBotAddedHandler(userId, homeFolder),
+            onBotRemovedFromGroup,
+          },
+        )
+      : Promise.resolve(false);
 
-  if (
+  const qqTask =
     qqConfig &&
     qqConfig.enabled !== false &&
     qqConfig.appId &&
     qqConfig.appSecret
-  ) {
-    qq = await imManager.connectUserQQ(
-      userId,
-      qqConfig,
-      onNewChat,
-      buildIsChatAuthorized(userId),
-      buildOnPairAttempt(userId),
-      {
-        onCommand: handleCommand,
-        resolveGroupFolder,
-        resolveEffectiveChatJid,
-        onAgentMessage,
-      },
-    );
-  }
+      ? imManager.connectUserQQ(
+          userId,
+          qqConfig,
+          onNewChat,
+          buildIsChatAuthorized(userId),
+          buildOnPairAttempt(userId),
+          {
+            onCommand: handleCommand,
+            resolveGroupFolder,
+            resolveEffectiveChatJid,
+            onAgentMessage,
+          },
+        )
+      : Promise.resolve(false);
 
-  if (
+  const wechatTask =
     wechatConfig &&
     wechatConfig.enabled !== false &&
     wechatConfig.botToken &&
     wechatConfig.ilinkBotId
-  ) {
-    wechat = await imManager.connectUserWeChat(
-      userId,
-      wechatConfig,
-      onNewChat,
-      {
-        ignoreMessagesBefore,
-        onCommand: handleCommand,
-        resolveGroupFolder,
-        resolveEffectiveChatJid,
-        onAgentMessage,
-      },
-    );
-  }
+      ? imManager.connectUserWeChat(userId, wechatConfig, onNewChat, {
+          ignoreMessagesBefore,
+          onCommand: handleCommand,
+          resolveGroupFolder,
+          resolveEffectiveChatJid,
+          onAgentMessage,
+        })
+      : Promise.resolve(false);
 
-  if (
+  const dingtalkTask =
     dingtalkConfig &&
     dingtalkConfig.enabled !== false &&
     dingtalkConfig.clientId &&
     dingtalkConfig.clientSecret
-  ) {
-    dingtalk = await imManager.connectUserDingTalk(
-      userId,
-      dingtalkConfig,
-      onNewChat,
-      {
-        ignoreMessagesBefore,
-        onCommand: handleCommand,
-        resolveGroupFolder,
-        resolveEffectiveChatJid,
-        onAgentMessage,
-        onBotAddedToGroup,
-        onBotRemovedFromGroup,
-        shouldProcessGroupMessage,
-        isGroupOwnerMessage,
-      },
-    );
-  }
+      ? imManager.connectUserDingTalk(userId, dingtalkConfig, onNewChat, {
+          ignoreMessagesBefore,
+          onCommand: handleCommand,
+          resolveGroupFolder,
+          resolveEffectiveChatJid,
+          onAgentMessage,
+          onBotAddedToGroup,
+          onBotRemovedFromGroup,
+          shouldProcessGroupMessage,
+          isGroupOwnerMessage,
+        })
+      : Promise.resolve(false);
 
-  if (
+  const discordTask =
     discordConfig &&
     discordConfig.enabled !== false &&
     discordConfig.botToken
-  ) {
-    discord = await imManager.connectUserDiscord(
-      userId,
-      discordConfig,
-      onNewChat,
-      {
-        ignoreMessagesBefore,
-        onCommand: handleCommand,
-        resolveGroupFolder,
-        resolveEffectiveChatJid,
-        onAgentMessage,
-        onBotAddedToGroup,
-        onBotRemovedFromGroup,
-        shouldProcessGroupMessage,
-        isGroupOwnerMessage,
-      },
-    );
-  }
+      ? imManager.connectUserDiscord(userId, discordConfig, onNewChat, {
+          ignoreMessagesBefore,
+          onCommand: handleCommand,
+          resolveGroupFolder,
+          resolveEffectiveChatJid,
+          onAgentMessage,
+          onBotAddedToGroup,
+          onBotRemovedFromGroup,
+          shouldProcessGroupMessage,
+          isGroupOwnerMessage,
+        })
+      : Promise.resolve(false);
+
+  const [feishu, telegram, qq, wechat, dingtalk, discord] = await Promise.all([
+    feishuTask,
+    telegramTask,
+    qqTask,
+    wechatTask,
+    dingtalkTask,
+    discordTask,
+  ]);
 
   return { feishu, telegram, qq, wechat, dingtalk, discord };
 }

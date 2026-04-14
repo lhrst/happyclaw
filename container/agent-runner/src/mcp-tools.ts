@@ -183,7 +183,7 @@ export function createMcpTools(ctx: McpContext): SdkMcpToolDefinition<any>[] {
     // --- send_image ---
     tool(
       'send_image',
-      "Send an image file from the workspace to the user or group via IM (Feishu/Telegram/DingTalk). The file must be an image (PNG, JPEG, GIF, WebP, etc.) and must exist in the workspace. Use this when you've generated or downloaded an image and want to share it with the user. Optionally include a caption.",
+      'Send an image file from the workspace to the user via IM. Supports PNG/JPEG/GIF/WebP. Optional caption.',
       {
         file_path: z
           .string()
@@ -1282,6 +1282,367 @@ Use the skills panel in the UI to find the skill ID (directory name, e.g. "memor
       },
     ),
   );
+
+  // ── diary_post_entry / diary_post_comment / diary_claim_tasks ───
+  // These tools let the agent post to the external headless-diary-system
+  // (lhrst.top) as the built-in "agent" user. The credentials live in
+  // data/config/diary-agent-service.json on the host.
+  //
+  // Gate: the tools register as long as the config file is readable from
+  // this process (either directly via the candidate paths or via env
+  // vars). This covers:
+  //   - admin home container (has mounted data dir)
+  //   - scheduled tasks running host-mode under the same OS user (no
+  //     isHome/isAdminHome flag, but still have fs access)
+  //   - future container-mode scheduled tasks injecting the token via env
+  // Environments without the config (member containers, other deployments)
+  // simply skip tool registration.
+  type DiaryServiceConfig = { endpoint: string; service_token: string };
+
+  const loadDiaryConfig = (): DiaryServiceConfig | null => {
+    // Try env vars first (cleanest for future container mode).
+    const envEndpoint = process.env.DIARY_AGENT_ENDPOINT;
+    const envToken = process.env.DIARY_AGENT_SERVICE_TOKEN;
+    if (envEndpoint && envToken) {
+      return { endpoint: envEndpoint, service_token: envToken };
+    }
+    // Fallback: read from the on-disk config file. The agent-runner has
+    // direct fs access to the HappyClaw data directory under host mode.
+    const candidates = [
+      path.join(
+        ctx.workspaceGroup,
+        '..',
+        '..',
+        '..',
+        'config',
+        'diary-agent-service.json',
+      ),
+      '/Users/litianqi/happyclaw/data/config/diary-agent-service.json',
+    ];
+    for (const candidate of candidates) {
+      try {
+        const resolved = path.resolve(candidate);
+        if (fs.existsSync(resolved)) {
+          const raw = fs.readFileSync(resolved, 'utf-8');
+          const parsed = JSON.parse(raw) as DiaryServiceConfig;
+          if (parsed.endpoint && parsed.service_token) {
+            return parsed;
+          }
+        }
+      } catch {
+        // ignore and keep trying
+      }
+    }
+    return null;
+  };
+
+  if (loadDiaryConfig() !== null) {
+
+    const diaryRequest = async (
+      subpath: string,
+      body: Record<string, unknown>,
+    ): Promise<{ ok: boolean; status: number; json: unknown; error?: string }> => {
+      const cfg = loadDiaryConfig();
+      if (!cfg) {
+        return {
+          ok: false,
+          status: 0,
+          json: null,
+          error:
+            'Diary service not configured: need DIARY_AGENT_SERVICE_TOKEN env var or data/config/diary-agent-service.json',
+        };
+      }
+      const url = `${cfg.endpoint.replace(/\/$/, '')}/api/v1/agent-service${subpath}`;
+      try {
+        const resp = await fetch(url, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${cfg.service_token}`,
+          },
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(30_000),
+        });
+        const text = await resp.text();
+        let parsed: unknown = null;
+        try {
+          parsed = text ? JSON.parse(text) : null;
+        } catch {
+          parsed = { raw: text };
+        }
+        return { ok: resp.ok, status: resp.status, json: parsed };
+      } catch (err) {
+        return {
+          ok: false,
+          status: 0,
+          json: null,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    };
+
+    tools.push(
+      // --- diary_post_entry ---
+      tool(
+        'diary_post_entry',
+        '以 agent 身份向 lhrst 的 headless-diary-system (lhrst.top) 发一个主贴。用于"发一个总结帖"、"把这段对话写成日记"等场景。作者是内置的 "ai-agent" 用户,用户在自己登录时也能看到。',
+        {
+          content: z
+            .string()
+            .min(1)
+            .describe(
+              'Markdown 正文。支持 #tag 行内标签,会被自动提取到 entry 的 tags 字段',
+            ),
+          manual_title: z
+            .string()
+            .optional()
+            .describe(
+              '可选的手动标题。如果不提供,diary 系统不会自动生成标题 (因为走的是 agent-service 直接路径,跳过了自动标题流水线)',
+            ),
+          extra_tags: z
+            .array(z.string())
+            .optional()
+            .describe('额外的 tag 列表,会和正文里的 #tag 合并去重'),
+        },
+        async (args) => {
+          const result = await diaryRequest('/entry', {
+            content: args.content,
+            manual_title: args.manual_title,
+            extra_tags: args.extra_tags,
+          });
+          if (!result.ok) {
+            return {
+              content: [
+                {
+                  type: 'text' as const,
+                  text: `diary_post_entry 失败: ${result.error ?? `HTTP ${result.status}`} ${JSON.stringify(result.json)}`,
+                },
+              ],
+              isError: true,
+            };
+          }
+          const entry = result.json as {
+            id?: string;
+            title?: string;
+            tags?: string[];
+          };
+          const url = entry.id
+            ? `https://lhrst.top/diary/${entry.id}`
+            : 'https://lhrst.top';
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: `✅ 主贴已发布\nid: ${entry.id}\ntitle: ${entry.title ?? '(自动生成)'}\ntags: ${(entry.tags ?? []).join(', ') || '-'}\n查看: ${url}`,
+              },
+            ],
+          };
+        },
+      ),
+
+      // --- diary_post_comment ---
+      tool(
+        'diary_post_comment',
+        '以 agent 身份在 diary 的某个 entry 下发一条评论。可选 parent_comment_id 做楼中楼回复 (回复给另一条评论)。用于回复用户 @agent 时的进展更新,或者作为对某条评论的回应。',
+        {
+          entry_id: z
+            .string()
+            .uuid()
+            .describe('要评论的 diary entry 的 UUID'),
+          content: z.string().min(1).describe('评论正文 (markdown)'),
+          parent_comment_id: z
+            .string()
+            .uuid()
+            .optional()
+            .describe(
+              '可选: 上层评论的 UUID, 创建一条楼中楼回复。parent 必须属于同一 entry',
+            ),
+        },
+        async (args) => {
+          const result = await diaryRequest('/comment', {
+            entry_id: args.entry_id,
+            content: args.content,
+            parent_comment_id: args.parent_comment_id,
+          });
+          if (!result.ok) {
+            return {
+              content: [
+                {
+                  type: 'text' as const,
+                  text: `diary_post_comment 失败: ${result.error ?? `HTTP ${result.status}`} ${JSON.stringify(result.json)}`,
+                },
+              ],
+              isError: true,
+            };
+          }
+          const comment = result.json as {
+            id?: string;
+            entry_id?: string;
+            parent_comment_id?: string | null;
+          };
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: `✅ 评论已发布\ncomment_id: ${comment.id}\nentry_id: ${comment.entry_id}${comment.parent_comment_id ? `\n楼中楼回复给: ${comment.parent_comment_id}` : ''}`,
+              },
+            ],
+          };
+        },
+      ),
+
+      // --- diary_claim_tasks ---
+      // Atomically claim pending @agent chat tasks. HappyClaw answers them
+      // instead of the diary server's celery worker (which used to call
+      // OpenRouter). Each call marks claimed rows as 'running' on the diary
+      // side, so subsequent polls won't see them.
+      tool(
+        'diary_claim_tasks',
+        '从 diary 拉取待处理的 @agent 对话任务 (原子认领, 并把 status 标成 running)。返回列表: [{id, entry_id, command, entry_title, entry_content, entry_created_at, additional_context}]。如果 tasks 为空说明没有待办。认领后必须在一段时间内调用 diary_submit_task_result 或 diary_fail_task 收尾, 否则任务会一直卡在 running。',
+        {
+          limit: z
+            .number()
+            .int()
+            .min(1)
+            .max(20)
+            .default(5)
+            .describe('单次最多认领多少条 (默认 5)'),
+        },
+        async (args) => {
+          const result = await diaryRequest('/claim-tasks', {
+            limit: args.limit ?? 5,
+          });
+          if (!result.ok) {
+            return {
+              content: [
+                {
+                  type: 'text' as const,
+                  text: `diary_claim_tasks 失败: ${result.error ?? `HTTP ${result.status}`} ${JSON.stringify(result.json)}`,
+                },
+              ],
+              isError: true,
+            };
+          }
+          const payload = result.json as {
+            tasks?: Array<{
+              id: string;
+              entry_id: string;
+              command: string;
+              entry_title: string;
+              entry_content: string;
+              entry_created_at: string;
+              additional_context: string;
+            }>;
+          };
+          const tasks = payload.tasks ?? [];
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text:
+                  tasks.length === 0
+                    ? 'no-pending-tasks'
+                    : JSON.stringify({ tasks }, null, 2),
+              },
+            ],
+          };
+        },
+      ),
+
+      // --- diary_submit_task_result ---
+      tool(
+        'diary_submit_task_result',
+        '为一条已认领的 @agent 任务提交最终答复。会自动在对应 entry 下创建一条 agent 评论并把 task 标成 done。调用前必须先用 diary_claim_tasks 拿到 task_id。',
+        {
+          task_id: z
+            .string()
+            .uuid()
+            .describe('diary_claim_tasks 返回的 task id'),
+          content: z
+            .string()
+            .min(1)
+            .describe('要发给用户的答复正文 (markdown)'),
+          parent_comment_id: z
+            .string()
+            .uuid()
+            .optional()
+            .describe(
+              '可选: 作为楼中楼回复挂到某条已有评论下 (一般不用)',
+            ),
+        },
+        async (args) => {
+          const result = await diaryRequest(
+            `/task/${args.task_id}/result`,
+            {
+              content: args.content,
+              parent_comment_id: args.parent_comment_id,
+            },
+          );
+          if (!result.ok) {
+            return {
+              content: [
+                {
+                  type: 'text' as const,
+                  text: `diary_submit_task_result 失败: ${result.error ?? `HTTP ${result.status}`} ${JSON.stringify(result.json)}`,
+                },
+              ],
+              isError: true,
+            };
+          }
+          const comment = result.json as { id?: string; entry_id?: string };
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: `✅ 任务答复已提交\ntask_id: ${args.task_id}\ncomment_id: ${comment.id}\nentry_id: ${comment.entry_id}`,
+              },
+            ],
+          };
+        },
+      ),
+
+      // --- diary_fail_task ---
+      tool(
+        'diary_fail_task',
+        '当已认领的任务无法回答时 (比如 entry 被删了、命令无法解析), 标记失败。会自动在对应 entry 下发一条"任务执行失败"评论。',
+        {
+          task_id: z
+            .string()
+            .uuid()
+            .describe('要标记失败的 task id'),
+          error: z
+            .string()
+            .min(1)
+            .describe('失败原因 (会展示给用户)'),
+        },
+        async (args) => {
+          const result = await diaryRequest(
+            `/task/${args.task_id}/fail`,
+            { error: args.error },
+          );
+          if (!result.ok) {
+            return {
+              content: [
+                {
+                  type: 'text' as const,
+                  text: `diary_fail_task 失败: ${result.error ?? `HTTP ${result.status}`} ${JSON.stringify(result.json)}`,
+                },
+              ],
+              isError: true,
+            };
+          }
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: `✅ 任务已标记失败: ${args.task_id}`,
+              },
+            ],
+          };
+        },
+      ),
+    );
+  }
 
   return tools;
 }
