@@ -61,3 +61,8 @@ Thumbs.db
 
 /log/
 nohup.out
+
+# Local-only (未同步到上游的个人文件)
+container/skills/article-poster/
+docs/scheduled-script-gotchas.md
+*.bak
