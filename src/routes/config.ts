@@ -14,7 +14,9 @@ import {
   deleteChatHistory,
   getRegisteredGroup,
   setRegisteredGroup,
+  updateChatName,
   getAgent,
+  VALID_ACTIVATION_MODES,
 } from '../db.js';
 import { authMiddleware, systemConfigMiddleware } from '../middleware/auth.js';
 import {
@@ -1210,6 +1212,22 @@ configRoutes.put(
       );
     }
 
+    // 启用「禁用 HappyClaw 记忆层」开关前必须给 admin 主容器配 customCwd，
+    // 否则 CLAUDE_CONFIG_DIR 仍指向 data/sessions/main/.claude，SDK 读不到 ~/.claude/
+    // 又没有 HappyClaw 记忆层注入，agent 会变成空白沙箱。
+    if (validation.data.disableMemoryLayerForAdminHost === true) {
+      const adminMain = getRegisteredGroup('web:main');
+      if (!adminMain || !adminMain.customCwd) {
+        return c.json(
+          {
+            error:
+              '启用前请先给 admin 主容器（web:main）配置 customCwd，否则 SDK 既读不到 HappyClaw 记忆层也读不到 ~/.claude/，会是空白沙箱。',
+          },
+          400,
+        );
+      }
+    }
+
     try {
       const saved = saveSystemSettings(validation.data);
       clearBillingEnabledCache();
@@ -1864,6 +1882,37 @@ configRoutes.get('/user-im/qq/paired-chats', authMiddleware, (c) => {
     }
   }
   return c.json({ chats });
+});
+
+// Rename a QQ paired chat
+configRoutes.put('/user-im/qq/paired-chats/:jid', authMiddleware, async (c) => {
+  const user = c.get('user') as AuthUser;
+  const jid = decodeURIComponent(c.req.param('jid'));
+
+  if (!jid.startsWith('qq:')) {
+    return c.json({ error: 'Invalid QQ chat JID' }, 400);
+  }
+
+  const groups = deps?.getRegisteredGroups() ?? {};
+  const group = groups[jid];
+  if (!group) {
+    return c.json({ error: 'Chat not found' }, 404);
+  }
+  if (group.created_by !== user.id) {
+    return c.json({ error: 'Not authorized to rename this chat' }, 403);
+  }
+
+  const body = await c.req.json<{ name?: string }>();
+  const name = (body.name ?? '').trim();
+  if (!name) {
+    return c.json({ error: 'Name is required' }, 400);
+  }
+
+  group.name = name;
+  setRegisteredGroup(jid, group);
+  updateChatName(jid, name);
+  logger.info({ jid, name, userId: user.id }, 'QQ chat renamed');
+  return c.json({ success: true });
 });
 
 // Remove (unpair) a QQ chat
@@ -2583,6 +2632,21 @@ configRoutes.put('/user-im/bindings/:imJid', authMiddleware, async (c) => {
     return c.json({ success: true });
   }
 
+  // Parse activation_mode for activation-only update
+  const rawActivationMode = body.activation_mode;
+  const activationMode =
+    typeof rawActivationMode === 'string' &&
+    VALID_ACTIVATION_MODES.has(rawActivationMode)
+      ? (rawActivationMode as typeof rawActivationMode &
+          'auto' | 'always' | 'when_mentioned' | 'owner_mentioned' | 'disabled')
+      : undefined;
+
+  // Parse owner_im_id for owner_mentioned mode
+  const ownerImId =
+    typeof body.owner_im_id === 'string' && body.owner_im_id.trim()
+      ? body.owner_im_id.trim()
+      : undefined;
+
   // Bind to workspace main conversation
   if (typeof body.target_main_jid === 'string' && body.target_main_jid.trim()) {
     const targetMainJid = body.target_main_jid.trim();
@@ -2618,6 +2682,8 @@ configRoutes.put('/user-im/bindings/:imJid', authMiddleware, async (c) => {
       target_main_jid: targetMainJid,
       target_agent_id: undefined,
       reply_policy: replyPolicy,
+      ...(activationMode !== undefined ? { activation_mode: activationMode } : {}),
+      ...(ownerImId !== undefined ? { owner_im_id: ownerImId } : {}),
     };
     applyBindingUpdate(imJid, updated);
     logger.info(
@@ -2627,8 +2693,23 @@ configRoutes.put('/user-im/bindings/:imJid', authMiddleware, async (c) => {
     return c.json({ success: true });
   }
 
+  // Activation-only update (no target, just update activation_mode and/or owner_im_id)
+  if (activationMode !== undefined || ownerImId !== undefined) {
+    const updated: RegisteredGroup = {
+      ...imGroup,
+      ...(activationMode !== undefined ? { activation_mode: activationMode } : {}),
+      ...(ownerImId !== undefined ? { owner_im_id: ownerImId } : {}),
+    };
+    applyBindingUpdate(imJid, updated);
+    logger.info(
+      { imJid, activationMode, ownerImId, userId: user.id },
+      'IM group activation_mode updated (bindings page)',
+    );
+    return c.json({ success: true });
+  }
+
   return c.json(
-    { error: 'Must provide target_main_jid, target_agent_id, or unbind' },
+    { error: 'Must provide target_main_jid, target_agent_id, activation_mode, or unbind' },
     400,
   );
 });

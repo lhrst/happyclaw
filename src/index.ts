@@ -113,6 +113,12 @@ import {
   resolveLocationInfo,
   type WorkspaceInfo,
 } from './im-command-utils.js';
+import {
+  extractLastTaskId,
+  broadcastToOwnerIMChannels as broadcastToOwnerIMChannelsPure,
+  resolveBroadcastFolder,
+  resolveTaskRoutingDecision,
+} from './task-routing.js';
 import { invalidateSessionCache, getWebDeps } from './web-context.js';
 import {
   getFeishuProviderConfigWithSource,
@@ -189,6 +195,9 @@ import { verifyPairingCode } from './telegram-pairing.js';
 import { sdkQuery } from './sdk-query.js';
 import { executeSessionReset } from './commands.js';
 
+// Set timezone so all child processes (host agents, containers) inherit it
+process.env.TZ = process.env.TZ || TIMEZONE;
+
 const GROUP_SYNC_INTERVAL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const execFileAsync = promisify(execFile);
 const DEFAULT_MAIN_JID = 'web:main';
@@ -221,6 +230,19 @@ export function feedStreamEventToCard(
     case 'tool_use_start':
       if (se.toolUseId && se.toolName) {
         session.startTool(se.toolUseId, se.toolName);
+        // Feishu streaming card wants richer metadata (skillName / nested /
+        // raw toolInput for AskUserQuestion). Attach separately so the
+        // StreamingSession union's common signature stays tight.
+        if (
+          session instanceof StreamingCardController &&
+          (se.skillName || se.isNested || se.toolInput)
+        ) {
+          session.setToolMeta(se.toolUseId, {
+            skillName: se.skillName,
+            isNested: se.isNested,
+            toolInput: se.toolInput,
+          });
+        }
         const label = se.skillName ? `技能 ${se.skillName}` : se.toolName;
         session.pushRecentEvent(`🔄 ${label}`);
       }
@@ -515,6 +537,36 @@ const RELATIVE_IMAGE_EXTENSIONS = new Set([
   '.svg',
 ]);
 const FEISHU_THREAD_TITLE_MAX_LEN = 48;
+
+/**
+ * Resolve the IM JID that send_image / send_file / other media MCP tools
+ * should target. Three cases:
+ * - Conversation agent: use the agent-bound route map (IM channel the
+ *   conversation agent was started on).
+ * - Home container: prefer the route map because ctx.chatJid is frozen to
+ *   the first IM source, while the home container serves multiple channels
+ *   concurrently. Fall back to chatJid if it's an IM JID.
+ * - Regular group: prefer chatJid when it's an IM JID, fall back to the
+ *   route map.
+ */
+function resolveImRoute(opts: {
+  ipcAgentId: string | null | undefined;
+  isHome: boolean;
+  chatJid: string;
+  sourceGroup: string;
+}): string | null {
+  const { ipcAgentId, isHome, chatJid, sourceGroup } = opts;
+  if (ipcAgentId) {
+    return (
+      activeImReplyRoutes.get(`${chatJid}#agent:${ipcAgentId}`) ??
+      activeImReplyRoutes.get(sourceGroup) ??
+      null
+    );
+  }
+  const imFromJid = getChannelType(chatJid) !== null ? chatJid : null;
+  const imFromGroup = activeImReplyRoutes.get(sourceGroup) ?? null;
+  return isHome ? (imFromGroup ?? imFromJid) : (imFromJid ?? imFromGroup);
+}
 
 /** Unbind an IM group from its conversation agent or main conversation, syncing DB + in-memory cache + failure counters. */
 function unbindImGroup(jid: string, reason: string): void {
@@ -2344,6 +2396,11 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
   const images = collectMessageImages(chatJid, missedMessages);
   const imagesForAgent = images.length > 0 ? images : undefined;
 
+  // Extract task_id from the most recent task-prompt message (if any).
+  // See extractLastTaskId() for semantics; see §C of the routing fix plan for
+  // why getMessagesSince (not getNewMessages) surfaces task-prompt rows here.
+  const messageTaskId = extractLastTaskId(missedMessages);
+
   logger.info(
     {
       group: group.name,
@@ -2352,6 +2409,7 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
       imageCount: images.length,
       shared,
       isRecovery,
+      messageTaskId,
     },
     'Processing messages',
   );
@@ -3067,6 +3125,7 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
         }
       },
       imagesForAgent,
+      messageTaskId,
     );
   } finally {
     await setTyping(chatJid, false);
@@ -3497,6 +3556,7 @@ async function runAgent(
   turnId?: string,
   onOutput?: (output: ContainerOutput) => Promise<void>,
   images?: Array<{ data: string; mimeType?: string }>,
+  messageTaskId?: string,
 ): Promise<{ status: 'success' | 'error' | 'closed'; error?: string }> {
   const isHome = !!group.is_home;
   // For the agent-runner: isMain means this is an admin home container (full privileges)
@@ -3586,6 +3646,7 @@ async function runAgent(
           isHome,
           isAdminHome,
           images,
+          messageTaskId,
         },
         onProcessCb,
         wrappedOnOutput,
@@ -3604,6 +3665,7 @@ async function runAgent(
           isHome,
           isAdminHome,
           images,
+          messageTaskId,
         },
         onProcessCb,
         wrappedOnOutput,
@@ -3961,10 +4023,11 @@ export function canSendCrossGroupMessage(
   return false;
 }
 
-/**
- * Broadcast a message to all connected IM channels of a user that haven't
- * already received it. Used by scheduled tasks to fan out to all IM channels.
- */
+// Thin production wrapper around the pure helper in ./task-routing.ts so the
+// internal call sites keep their short signature (deps inferred from the
+// runtime IM manager + DB). Tests should import `broadcastToOwnerIMChannels`
+// from ./task-routing.js directly and pass their own deps — that file has no
+// side effects, unlike this one (which runs main() at module load).
 function broadcastToOwnerIMChannels(
   userId: string,
   sourceFolder: string,
@@ -3972,24 +4035,31 @@ function broadcastToOwnerIMChannels(
   sendFn: (jid: string) => void,
   notifyChannels?: string[] | null,
 ): void {
-  const sentChannelTypes = new Set<string>();
-  for (const jid of alreadySentJids) {
-    const ct = getChannelType(jid);
-    if (ct) sentChannelTypes.add(ct);
-  }
-  const connectedTypes = imManager.getConnectedChannelTypes(userId);
-  const ownerGroups = getGroupsByOwner(userId);
-  for (const channelType of connectedTypes) {
-    if (sentChannelTypes.has(channelType)) continue;
-    if (notifyChannels && !notifyChannels.includes(channelType)) continue;
-    const target = ownerGroups.find(
-      (g) => getChannelType(g.jid) === channelType && g.folder === sourceFolder,
-    );
-    if (target) {
-      sendFn(target.jid);
-      sentChannelTypes.add(channelType);
-    }
-  }
+  broadcastToOwnerIMChannelsPure(
+    userId,
+    sourceFolder,
+    alreadySentJids,
+    sendFn,
+    notifyChannels,
+    {
+      getConnectedChannelTypes: imManager.getConnectedChannelTypes.bind(imManager),
+      getGroupsByOwner,
+      getChannelType,
+      resolveJidFolder: (jid: string) => {
+        // Follow ImBindingDialog's target_main_jid binding to the bound
+        // workspace's folder. Delegated to resolveWorkspaceJid so we inherit
+        // its legacy-format compatibility: historical DBs may store
+        // target_main_jid as `web:{folder}` instead of `web:{uuid}`,
+        // and resolveWorkspaceJid folds both shapes to the canonical
+        // registered jid.
+        const effectiveJid = resolveWorkspaceJid(jid);
+        if (!effectiveJid) return null;
+        const target =
+          registeredGroups[effectiveJid] ?? getRegisteredGroup(effectiveJid);
+        return target?.folder ?? null;
+      },
+    },
+  );
 }
 
 function startIpcWatcher(): void {
@@ -4058,10 +4128,22 @@ function startIpcWatcher(): void {
       /* tasks-run dir may not exist */
     }
 
-    // Pre-resolve owner's home folder once per group (avoid repeated DB queries in the message loop)
-    const ownerHomeFolderForIm = sourceGroupEntry?.created_by
-      ? getUserHomeGroup(sourceGroupEntry.created_by)?.folder || sourceGroup
-      : sourceGroup;
+    // Broadcast folder: the workspace folder whose IPC message we are
+    // processing. Fix F: use sourceGroup (the emitting workspace's folder),
+    // NOT the owner's home folder — non-home workspaces bind to their own
+    // IM groups and must route replies to those bindings.
+    //
+    // Go through resolveBroadcastFolder so the choice between sourceGroup
+    // and ownerHome is locked by a unit test. Reverting this line to
+    // `ownerHome?.folder || sourceGroup` (the pre-fix F behavior) must
+    // break the helper's test, not silently pass CI.
+    const ownerHomeFolderCandidate = sourceGroupEntry?.created_by
+      ? getUserHomeGroup(sourceGroupEntry.created_by)?.folder
+      : null;
+    const broadcastFolder = resolveBroadcastFolder(
+      sourceGroup,
+      ownerHomeFolderCandidate,
+    );
 
     for (const {
       path: ipcRoot,
@@ -4122,29 +4204,32 @@ function startIpcWatcher(): void {
                     sendImWithFailTracking(ipcImRoute, data.text, localImages);
                   }
 
-                  // Scheduled task: route to the task's configured chat_jid,
-                  // or broadcast to all connected IM channels of the owner
-                  if (data.isScheduledTask && sourceGroupEntry?.created_by) {
+                  // Scheduled-task output routing. Decision logic is in
+                  // resolveTaskRoutingDecision() (src/task-routing.ts) so it
+                  // can be unit-tested without booting this module.
+                  const routingDecision = resolveTaskRoutingDecision(
+                    data,
+                    ipcTaskId,
+                    !!sourceGroupEntry?.created_by,
+                    { getTaskById, getChannelType },
+                  );
+                  if (
+                    routingDecision.mode !== 'none' &&
+                    sourceGroupEntry?.created_by
+                  ) {
                     const taskLocalImages = extractLocalImImagePaths(
                       data.text,
                       sourceGroup,
                     );
-                    let taskNotifyChannels: string[] | null | undefined;
-                    let taskChatJid: string | undefined;
-                    if (ipcTaskId) {
-                      const taskRecord = getTaskById(ipcTaskId);
-                      taskNotifyChannels = taskRecord?.notify_channels;
-                      taskChatJid = taskRecord?.chat_jid;
-                    }
-                    // If the task targets a specific IM group, send directly to it
-                    // (skip if already sent via data.chatJid or ipcImRoute above)
-                    if (taskChatJid && getChannelType(taskChatJid)) {
+                    if (routingDecision.mode === 'direct') {
+                      // Task targets a specific IM group; send there unless
+                      // the prior branches already delivered to the same jid.
                       if (
-                        taskChatJid !== data.chatJid &&
-                        taskChatJid !== ipcImRoute
+                        routingDecision.taskChatJid !== data.chatJid &&
+                        routingDecision.taskChatJid !== ipcImRoute
                       ) {
                         sendImWithFailTracking(
-                          taskChatJid,
+                          routingDecision.taskChatJid,
                           data.text,
                           taskLocalImages,
                         );
@@ -4156,7 +4241,7 @@ function startIpcWatcher(): void {
                       );
                       broadcastToOwnerIMChannels(
                         sourceGroupEntry.created_by,
-                        ownerHomeFolderForIm,
+                        broadcastFolder,
                         alreadySent,
                         (jid) =>
                           sendImWithFailTracking(
@@ -4164,7 +4249,7 @@ function startIpcWatcher(): void {
                             data.text,
                             taskLocalImages,
                           ),
-                        taskNotifyChannels,
+                        routingDecision.notifyChannels,
                       );
                     }
                   }
@@ -4205,28 +4290,12 @@ function startIpcWatcher(): void {
                   const caption = data.caption || undefined;
                   const fileName = data.fileName || undefined;
 
-                  // For conversation agents, use activeImReplyRoutes (the IM
-                  // channel this conversation agent is bound to — e.g. DingTalk JID).
-                  // For home containers, always prefer activeImReplyRoutes because
-                  // the agent's ctx.chatJid is frozen to whichever IM channel
-                  // started the session, while home containers serve messages
-                  // from multiple IM channels concurrently — the route map is
-                  // the source of truth, updated via activeRouteUpdaters on each
-                  // IPC injection.
-                  const imgImRoute = ipcAgentId
-                    ? (activeImReplyRoutes.get(
-                        `${data.chatJid}#agent:${ipcAgentId}`,
-                      ) ??
-                      activeImReplyRoutes.get(sourceGroup) ??
-                      null)
-                    : isHome
-                      ? (activeImReplyRoutes.get(sourceGroup) ??
-                        (getChannelType(data.chatJid) !== null
-                          ? data.chatJid
-                          : null))
-                      : getChannelType(data.chatJid) !== null
-                        ? data.chatJid
-                        : (activeImReplyRoutes.get(sourceGroup) ?? null);
+                  const imgImRoute = resolveImRoute({
+                    ipcAgentId,
+                    isHome,
+                    chatJid: data.chatJid,
+                    sourceGroup,
+                  });
                   if (imgImRoute) {
                     const sent = await retryImOperation(
                       'send_image',
@@ -4294,24 +4363,28 @@ function startIpcWatcher(): void {
                   });
                   broadcastToWebClients(imgChatJid, displayText);
 
-                  // Scheduled task: broadcast image to all connected IM channels
-                  // (not applicable for agent IPC)
+                  // Scheduled-task image routing. Same decision function as the
+                  // message branch; image IPC has no direct-to-chat_jid mode
+                  // (images only ever fan out), so we ignore 'direct' and
+                  // broadcast on either 'direct' or 'broadcast'.
+                  const imgRoutingDecision = ipcAgentId
+                    ? { mode: 'none' as const }
+                    : resolveTaskRoutingDecision(
+                        data,
+                        ipcTaskId,
+                        !!sourceGroupEntry?.created_by,
+                        { getTaskById, getChannelType },
+                      );
                   if (
-                    !ipcAgentId &&
-                    data.isScheduledTask &&
+                    imgRoutingDecision.mode !== 'none' &&
                     sourceGroupEntry?.created_by
                   ) {
                     const alreadySent = new Set<string>(
                       [data.chatJid, imgImRoute].filter(Boolean) as string[],
                     );
-                    let imgTaskNotifyChannels: string[] | null | undefined;
-                    if (ipcTaskId) {
-                      const imgTaskRecord = getTaskById(ipcTaskId);
-                      imgTaskNotifyChannels = imgTaskRecord?.notify_channels;
-                    }
                     broadcastToOwnerIMChannels(
                       sourceGroupEntry.created_by,
-                      ownerHomeFolderForIm,
+                      broadcastFolder,
                       alreadySent,
                       (jid) =>
                         imManager
@@ -4328,7 +4401,7 @@ function startIpcWatcher(): void {
                               'Failed to broadcast task image to IM',
                             ),
                           ),
-                      imgTaskNotifyChannels,
+                      imgRoutingDecision.notifyChannels,
                     );
                   }
 
@@ -4645,12 +4718,30 @@ async function processTaskIpc(
           data.context_mode === 'group' || data.context_mode === 'isolated'
             ? data.context_mode
             : 'isolated';
-        const executionMode =
-          data.execution_mode === 'host' && isAdminHome
-            ? 'host'
-            : data.execution_mode === 'container'
-              ? 'container'
-              : null;
+        // Inherit execution_mode from the source workspace.
+        // - Source is host: default host, allow explicit container downgrade.
+        // - Source is container: default container, REJECT explicit host
+        //   (prevents container-bound agents from escaping isolation; security).
+        // This matches the user-facing semantics: "a task created from a
+        // docker workspace runs in docker; a task created from a host workspace
+        // runs on host unless explicitly overridden to docker."
+        const sourceIsHost = sourceGroupEntry?.executionMode === 'host';
+        let executionMode: 'host' | 'container';
+        if (data.execution_mode === 'host') {
+          if (!sourceIsHost) {
+            logger.warn(
+              { sourceGroup, targetJid },
+              'schedule_task: host mode requested from container source — forcing container',
+            );
+            executionMode = 'container';
+          } else {
+            executionMode = 'host';
+          }
+        } else if (data.execution_mode === 'container') {
+          executionMode = 'container';
+        } else {
+          executionMode = sourceIsHost ? 'host' : 'container';
+        }
         const taskCreatedBy = resolveTaskOwner(
           {},
           sourceGroupEntry,
@@ -5071,22 +5162,12 @@ async function processTaskIpc(
             }
           }
 
-          // Route to IM: for conversation agents, use activeImReplyRoutes (the IM
-          // channel this conversation agent is bound to — e.g. DingTalk group JID).
-          // Home containers also prefer the route map because their ctx.chatJid
-          // is frozen to the session's first IM source, see send_image above.
-          const fileImRoute = ipcAgentId
-            ? (activeImReplyRoutes.get(`${data.chatJid}#agent:${ipcAgentId}`) ??
-              activeImReplyRoutes.get(sourceGroup) ??
-              null)
-            : isHome
-              ? (activeImReplyRoutes.get(sourceGroup) ??
-                (getChannelType(data.chatJid) !== null
-                  ? data.chatJid
-                  : null))
-              : getChannelType(data.chatJid) !== null
-                ? data.chatJid
-                : (activeImReplyRoutes.get(sourceGroup) ?? null);
+          const fileImRoute = resolveImRoute({
+            ipcAgentId,
+            isHome,
+            chatJid: data.chatJid,
+            sourceGroup,
+          });
           if (fileImRoute) {
             const imFileName = data.fileName || path.basename(resolvedPath);
             const sent = await retryImOperation('send_file', fileImRoute, () =>
@@ -6136,30 +6217,43 @@ async function startMessageLoop(): Promise<void> {
 }
 
 /**
- * Check if a process tree has actively working child processes.
- * Returns true if any descendant is consuming CPU (> 0.5%), indicating
- * real work (training, processing) rather than a network-blocked hang.
+ * Check if a process tree has actively working descendant processes.
+ * Returns true if any descendant (not just direct children) is consuming
+ * CPU (> 0.5%), indicating real work rather than a network-blocked hang.
  */
 async function hasActiveCpuDescendants(pid: number): Promise<boolean> {
   const execFileAsync = promisify(execFile);
   try {
-    // Get direct child PIDs using pgrep
-    const { stdout: pgrepOut } = await execFileAsync('pgrep', ['-P', String(pid)], {
-      timeout: 3000,
-    });
-    const pids = pgrepOut.trim();
-    if (!pids) return false;
+    const { stdout } = await execFileAsync(
+      'ps',
+      ['-eo', 'pid=,ppid=,pcpu='],
+      { timeout: 3000 },
+    );
 
-    // Check CPU usage of all child PIDs
-    const pidList = pids.split('\n').join(',');
-    const { stdout: psOut } = await execFileAsync('ps', ['-p', pidList, '-o', 'pid=,pcpu='], {
-      timeout: 3000,
-    });
-    if (!psOut.trim()) return false;
+    const children = new Map<number, number[]>();
+    const cpuByPid = new Map<number, number>();
+    for (const line of stdout.trim().split('\n')) {
+      const parts = line.trim().split(/\s+/);
+      if (parts.length < 3) continue;
+      const p = parseInt(parts[0], 10);
+      const pp = parseInt(parts[1], 10);
+      const cpu = parseFloat(parts[2]);
+      if (isNaN(p) || isNaN(pp)) continue;
+      if (!children.has(pp)) children.set(pp, []);
+      children.get(pp)!.push(p);
+      cpuByPid.set(p, cpu);
+    }
 
-    for (const line of psOut.trim().split('\n')) {
-      const cpu = parseFloat(line.trim().split(/\s+/)[1] || '0');
-      if (cpu > 0.5) return true;
+    // Walk the full descendant tree (not just direct children)
+    const stack = [pid];
+    while (stack.length > 0) {
+      const current = stack.pop()!;
+      const kids = children.get(current);
+      if (!kids) continue;
+      for (const kid of kids) {
+        if ((cpuByPid.get(kid) ?? 0) > 0.5) return true;
+        stack.push(kid);
+      }
     }
     return false;
   } catch {
@@ -6170,9 +6264,6 @@ async function hasActiveCpuDescendants(pid: number): Promise<boolean> {
 async function recoverStuckPendingGroups(): Promise<void> {
   const stuckGroups = queue.getStuckPendingGroups(STUCK_RUNNER_IDLE_MS);
   for (const { jid, idleMs } of stuckGroups) {
-    // Before restarting, check if the runner process has active child processes.
-    // If children exist, the agent is likely executing a long-running command
-    // (e.g. training, downloading datasets) — skip restart to avoid killing it.
     const pid = queue.getRunnerPid(jid);
     if (pid && (await hasActiveCpuDescendants(pid))) {
       logger.info(
@@ -6421,8 +6512,17 @@ function buildOnNewChat(
   return (chatJid, chatName) => {
     const existing = registeredGroups[chatJid];
     if (existing) {
-      // Already owned by this user — nothing to do
-      if (existing.created_by === userId) return;
+      // Already owned by this user — update name if changed (IM channel may now have real group name)
+      if (existing.created_by === userId) {
+        const trimmed = chatName.trim();
+        if (trimmed && existing.name !== trimmed) {
+          existing.name = trimmed;
+          setRegisteredGroup(chatJid, existing);
+          registeredGroups[chatJid] = existing;
+          logger.debug({ chatJid, chatName: trimmed }, 'Updated IM group name (buildOnNewChat)');
+        }
+        return;
+      }
 
       // Don't override groups with explicit IM routing configured.
       if (existing.target_agent_id || existing.target_main_jid) return;
@@ -7071,6 +7171,7 @@ async function connectUserIMChannels(
           onBotRemovedFromGroup,
           shouldProcessGroupMessage,
           isGroupOwnerMessage,
+          resolveRegisteredGroup: getRegisteredGroup,
         })
       : Promise.resolve(false);
 
@@ -7636,6 +7737,7 @@ async function main(): Promise<void> {
             onBotRemovedFromGroup: buildOnBotRemovedFromGroup(),
             shouldProcessGroupMessage,
             isGroupOwnerMessage,
+            resolveRegisteredGroup: getRegisteredGroup,
           },
         );
         logger.info(
@@ -7957,7 +8059,7 @@ async function main(): Promise<void> {
     sendMessage,
     broadcastStreamEvent,
     onWorkspaceCreated: broadcastGroupCreated,
-    storePromptMessage: (chatJid, senderId, senderName, text) => {
+    storePromptMessage: (chatJid, senderId, senderName, text, taskId) => {
       const msgId = crypto.randomUUID();
       const now = new Date().toISOString();
       ensureChatExists(chatJid);
@@ -7970,7 +8072,7 @@ async function main(): Promise<void> {
         now,
         false,
         {
-          meta: { sourceKind: 'scheduled_task_prompt' },
+          meta: { sourceKind: 'scheduled_task_prompt', taskId },
         },
       );
       broadcastNewMessage(chatJid, {
@@ -7996,11 +8098,12 @@ async function main(): Promise<void> {
 
       if (options.ownerId) {
         const ownerHome = getUserHomeGroup(options.ownerId);
-        if (ownerHome?.folder) {
-          const localImages = extractLocalImImagePaths(text, ownerHome.folder);
+        const broadcastFolder = options.workspaceFolder ?? ownerHome?.folder;
+        if (broadcastFolder) {
+          const localImages = extractLocalImImagePaths(text, broadcastFolder);
           broadcastToOwnerIMChannels(
             options.ownerId,
-            ownerHome.folder,
+            broadcastFolder,
             new Set<string>(),
             (jid) => sendImWithFailTracking(jid, text, localImages),
             options.notifyChannels,

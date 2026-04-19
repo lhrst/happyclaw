@@ -70,7 +70,6 @@ export function ChatView({ groupJid, onBack, headerLeft }: ChatViewProps) {
   const [mobileActionsOpen, setMobileActionsOpen] = useState(false);
   // null = dialog closed; MAIN_BINDING = main conversation; other = agent id
   const [bindingAgentId, setBindingAgentId] = useState<string | null>(null);
-  const [showNewConversation, setShowNewConversation] = useState(false);
   const [renameTarget, setRenameTarget] = useState<{ agentId: string; name: string } | null>(null);
   const [topicFilter, setTopicFilter] = useState('');
   const [isDesktop, setIsDesktop] = useState(() =>
@@ -342,8 +341,10 @@ export function ChatView({ groupJid, onBack, headerLeft }: ChatViewProps) {
   const [scrollTrigger, setScrollTrigger] = useState(0);
 
   const handleSend = async (content: string, attachments?: Array<{ data: string; mimeType: string }>) => {
-    await sendMessage(groupJid, content, attachments);
-    setScrollTrigger(n => n + 1);
+    const ok = await sendMessage(groupJid, content, attachments);
+    // 只有发送成功时才触发滚动；失败时保留当前视图位置，避免用户上下文切换。
+    if (ok) setScrollTrigger(n => n + 1);
+    return ok;
   };
 
   const handleLoadMore = () => {
@@ -600,7 +601,11 @@ export function ChatView({ groupJid, onBack, headerLeft }: ChatViewProps) {
             deleteAgentAction(groupJid, id);
           }}
           onRenameAgent={(id, currentName) => setRenameTarget({ agentId: id, name: currentName })}
-          onCreateConversation={() => setShowNewConversation(true)}
+          onCreateConversation={() => {
+            createConversation(groupJid, '').then((agent) => {
+              if (agent) setActiveAgentTab(groupJid, agent.id);
+            });
+          }}
           onBindIm={setBindingAgentId}
           onBindMainIm={!isHome ? () => setBindingAgentId(MAIN_BINDING) : undefined}
           onReorder={(orderedIds) => reorderConversations(groupJid, orderedIds)}
@@ -659,9 +664,10 @@ export function ChatView({ groupJid, onBack, headerLeft }: ChatViewProps) {
                       agentId={activeAgentTab}
                     />
                     <MessageInput
-                      onSend={async (content, attachments) => {
-                        sendAgentMessage(groupJid, activeAgentTab, content, attachments);
-                        setScrollTrigger(n => n + 1);
+                      onSend={(content, attachments) => {
+                        const ok = sendAgentMessage(groupJid, activeAgentTab, content, attachments);
+                        if (ok) setScrollTrigger(n => n + 1);
+                        return ok;
                       }}
                       groupJid={groupJid}
                       onResetSession={() => { setResetAgentId(activeAgentTab); setShowResetConfirm(true); }}
@@ -694,9 +700,10 @@ export function ChatView({ groupJid, onBack, headerLeft }: ChatViewProps) {
                 agentId={activeAgentTab}
               />
               <MessageInput
-                onSend={async (content, attachments) => {
-                  sendAgentMessage(groupJid, activeAgentTab, content, attachments);
-                  setScrollTrigger(n => n + 1);
+                onSend={(content, attachments) => {
+                  const ok = sendAgentMessage(groupJid, activeAgentTab, content, attachments);
+                  if (ok) setScrollTrigger(n => n + 1);
+                  return ok;
                 }}
                 groupJid={groupJid}
                 onResetSession={() => { setResetAgentId(activeAgentTab); setShowResetConfirm(true); }}
@@ -979,19 +986,6 @@ export function ChatView({ groupJid, onBack, headerLeft }: ChatViewProps) {
           onClose={() => setBindingAgentId(null)}
         />
       )}
-
-      <PromptDialog
-        open={showNewConversation}
-        title="新建对话"
-        label="对话名称"
-        placeholder="输入对话名称"
-        onConfirm={(name) => {
-          createConversation(groupJid, name).then((agent) => {
-            if (agent) setActiveAgentTab(groupJid, agent.id);
-          });
-        }}
-        onClose={() => setShowNewConversation(false)}
-      />
 
       <PromptDialog
         open={renameTarget !== null}

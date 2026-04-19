@@ -88,6 +88,8 @@ export interface IMChannelConnectOpts {
   shouldProcessGroupMessage?: (chatJid: string, senderImId?: string) => boolean;
   /** owner_mentioned 模式下检查发送者是否为 owner */
   isGroupOwnerMessage?: (chatJid: string, senderImId?: string) => boolean;
+  /** Resolve registered group for a jid */
+  resolveRegisteredGroup?: (jid: string) => { activation_mode?: string } | undefined;
   /** 飞书流式卡片按钮中断回调 */
   onCardInterrupt?: (chatJid: string) => void;
 }
@@ -450,7 +452,11 @@ export function createQQChannel(config: QQConnectionConfig): IMChannel {
       }
     },
 
-    async sendMessage(chatId: string, text: string): Promise<void> {
+    async sendMessage(
+      chatId: string,
+      text: string,
+      localImagePaths?: string[],
+    ): Promise<void> {
       if (!inner) {
         logger.warn(
           { chatId },
@@ -458,7 +464,7 @@ export function createQQChannel(config: QQConnectionConfig): IMChannel {
         );
         return;
       }
-      await inner.sendMessage(chatId, text);
+      await inner.sendMessage(chatId, text, localImagePaths);
     },
 
     async sendImage(
@@ -476,6 +482,21 @@ export function createQQChannel(config: QQConnectionConfig): IMChannel {
         return;
       }
       await inner.sendImage(chatId, imageBuffer, mimeType, caption, fileName);
+    },
+
+    async sendFile(
+      chatId: string,
+      filePath: string,
+      fileName: string,
+    ): Promise<void> {
+      if (!inner) {
+        logger.warn(
+          { chatId },
+          'QQ channel not connected, skip sending file',
+        );
+        return;
+      }
+      await inner.sendFile(chatId, filePath, fileName);
     },
 
     async setTyping(_chatId: string, _isTyping: boolean): Promise<void> {
@@ -608,6 +629,7 @@ export function createDingTalkChannel(
           onBotRemovedFromGroup: opts.onBotRemovedFromGroup,
           shouldProcessGroupMessage: opts.shouldProcessGroupMessage,
           isGroupOwnerMessage: opts.isGroupOwnerMessage,
+          resolveRegisteredGroup: opts.resolveRegisteredGroup,
         });
         return inner.isConnected();
       } catch (err) {

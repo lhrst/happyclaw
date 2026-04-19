@@ -95,6 +95,7 @@ export interface NewMessage {
   sdk_message_uuid?: string | null;
   source_kind?: MessageSourceKind | null;
   finalization_reason?: MessageFinalizationReason | null;
+  task_id?: string | null;
 }
 
 export type MessageSourceKind =
@@ -322,7 +323,7 @@ export interface SubAgent {
   source_kind?: 'manual' | 'feishu_thread' | null;
   thread_id?: string | null;
   root_message_id?: string | null;
-  title_source?: 'manual' | 'feishu_root' | null;
+  title_source?: 'manual' | 'feishu_root' | 'auto' | 'auto_pending' | null;
   last_active_at?: string | null;
 }
 

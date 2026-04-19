@@ -210,6 +210,7 @@ StreamEvent 类型以 `shared/stream-event.ts` 为单一真相源，构建时通
 | 项目级 Skills `container/skills/` | `/workspace/project-skills` | 只读 | 只读 |
 | 用户级 Skills `~/.claude/skills/` | `/workspace/user-skills` | 只读 | admin 创建的会话可读 |
 | 环境变量 `data/env/{folder}/env` | `/workspace/env-dir/env` | 只读 | 只读 |
+| 持久 extra 目录 `data/extra/{folder}/` | `/workspace/extra` | 读写 | 读写（仅自己） |
 | 额外挂载（白名单内） | `/workspace/extra/{name}` | 按白名单 | 按白名单（`nonMainReadOnly` 时强制只读） |
 
 ### 3.5 配置优先级
@@ -369,6 +370,7 @@ data/
   config/registration.json                 # 注册设置（开关、邀请码要求）
   config/session-secret.key                # 会话签名密钥（0600 权限）
   config/system-settings.json              # 系统运行参数（容器超时、并发限制等）
+  extra/{folder}/                            # 容器持久 extra 目录（bind-mount 到 /workspace/extra/）
   streaming-buffer/                         # 流式文本磁盘缓冲（崩溃恢复用，自动清理）
   skills/{userId}/                         # 用户级 Skills 数据
   mcp-servers/{userId}/servers.json        # 用户 MCP Servers 配置
@@ -613,7 +615,22 @@ make dev           # 启动前后端（首次自动安装依赖和构建镜像�
 make dev-backend   # 仅启动后端
 make dev-web       # 仅启动前端
 make build         # 编译全部（后端 + 前端 + agent-runner）
-make start         # 一键启动生产环境
+make start         # 一键启动生产环境（前台阻塞运行，日志输出到终端）
+make status        # 查看服务运行状态（进程、端口、日志、Docker 容器）
+make logs           # 实时查看日志（仅在用户自行后台化时有效）
+make stop           # 停止占用 3000 端口的服务（前台运行时请直接 Ctrl+C）
+```
+
+**开发模式选择：**
+
+| 场景 | 命令 | 说明 |
+|------|------|------|
+| 改完代码重启 | Ctrl+C 停止后再 `make start` | 前台阻塞运行 |
+| 改完前端热更新 | `make dev-web`（另开终端） | Vite 热更新 |
+| 改完后端快速验证 | `make dev-backend`（另开终端） | tsx watch |
+| 生产环境运行 | `make start` | 前台阻塞运行；如需后台化请自行 `make start > /tmp/happyclaw.log 2>&1 &` |
+
+```bash
 make typecheck     # TypeScript 全量类型检查（后端 + 前端 + agent-runner）
 make test          # 约束测试（vitest，重构前/后必跑，详见 §11）
 make format        # 格式化代码（prettier）
